@@ -1,0 +1,583 @@
+---
+title: "TUBES KOMSTAT"
+author: "lovianora saragih"
+date: "2026-12-02"
+output: html_document
+---
+
+# CLEANING DATA
+
+```{r}
+library(dplyr)
+library(stringr)
+
+komoditas_dibuang <- c("tebu")     
+
+#KONDISI AWAL (sebelum cleaning)
+na_awal <- data_seragam |>
+  group_by(komoditas) |>
+  summarise(baris         = n(),
+            na_produksi   = sum(is.na(produksi_ton)),
+            na_luas       = sum(is.na(luas_panen_ha)),
+            na_produktivitas = sum(is.na(produktivitas_kw_ha)),
+            .groups = "drop")
+cat("=== SEBELUM CLEANING ===\n")
+print(na_awal)
+
+#RAPIKAN NAMA WILAYAH 
+d <- data_seragam |>
+  mutate(
+    tahun          = as.integer(tahun),
+    kabupaten_kota = str_squish(kabupaten_kota),
+    kabupaten_kota = recode(kabupaten_kota,
+                            "Tulangbawang" = "Tulang Bawang",
+                            "Tuba Barat"   = "Tulang Bawang Barat")
+  )
+
+#BUANG KOMODITAS YANG TIDAK DIPAKAI
+d <- d |> filter(!str_to_lower(komoditas) %in% komoditas_dibuang)
+
+#CEK DUPLIKAT 
+duplikat <- d |> count(komoditas, tahun, kabupaten_kota) |> filter(n > 1)
+cat("\nBaris duplikat:", nrow(duplikat), "\n")
+if (nrow(duplikat) > 0) print(duplikat)
+
+#ISI MISSING VALUE DENGAN RATA-RATA 
+d <- d |> mutate(terisi = is.na(produksi_ton))     # tandai baris yang kosong
+
+#pakai rata-rata produksi kabupaten yang sama di tahun lain
+d <- d |>
+  group_by(komoditas, kabupaten_kota) |>
+  mutate(rata_kab = mean(produksi_ton, na.rm = TRUE),
+         produksi_ton = if_else(is.na(produksi_ton) & !is.nan(rata_kab),
+                                rata_kab, produksi_ton)) |>
+  ungroup() |>
+  select(-rata_kab) |>
+  mutate(produktivitas_kw_ha = if_else(terisi & !is.na(produksi_ton) & luas_panen_ha > 0,
+                                       produksi_ton * 10 / luas_panen_ha,
+                                       produktivitas_kw_ha))
+
+#kabupaten yang kosong di SEMUA tahun -> pakai rata-rata
+# produktivitas kabupaten lain di tahun yang sama, dikali luas panennya
+d <- d |>
+  group_by(komoditas, tahun) |>
+  mutate(prod_rata = mean(produktivitas_kw_ha, na.rm = TRUE)) |>
+  ungroup() |>
+  mutate(produksi_ton = if_else(is.na(produksi_ton) & !is.nan(prod_rata) & luas_panen_ha > 0,
+                                prod_rata * luas_panen_ha / 10, produksi_ton),
+         produktivitas_kw_ha = if_else(terisi & !is.na(produksi_ton) & luas_panen_ha > 0,
+                                       produksi_ton * 10 / luas_panen_ha,
+                                       produktivitas_kw_ha)) |>
+  select(-prod_rata)
+
+#KONDISI AKHIR (sesudah cleaning) 
+na_akhir <- d |>
+  group_by(komoditas) |>
+  summarise(baris         = n(),
+            na_produksi   = sum(is.na(produksi_ton)),
+            na_luas       = sum(is.na(luas_panen_ha)),
+            na_produktivitas = sum(is.na(produktivitas_kw_ha)),
+            diisi_rata2   = sum(terisi),
+            .groups = "drop")
+cat("SESUDAH CLEANING")
+print(na_akhir)
+cat("\nBaris yang diisi rata-rata:", sum(d$terisi), "\n")
+cat("NA yang masih tersisa     :",
+    sum(is.na(d$produksi_ton) | is.na(d$luas_panen_ha) | is.na(d$produktivitas_kw_ha)), "\n")
+
+#DATA FINAL (LAYOUT UNTUK ANALISIS)
+data_final <- d |>
+  transmute(tahun,
+            kabupaten_kota,
+            komoditas        = str_to_title(komoditas),
+            produksi         = round(produksi_ton, 2),
+            luas_panen_areal = round(luas_panen_ha, 4),
+            produktivitas    = round(produktivitas_kw_ha, 2)) |>
+  arrange(tahun, kabupaten_kota, komoditas)
+
+cat("Jumlah baris data_final:", nrow(data_final), "\n")
+View(data_final)
+```
+
+# FORMATING DATA
+
+```{r}
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(stringr)
+library(purrr)
+
+#PENGATURAN
+file_input <- "C:/Users/ASUS/Downloads/DATSET BERSIH (1).xlsx"   # GANTI kalau lokasinya berbeda
+
+if (!file.exists(file_input)) {
+  stop("File tidak ditemukan: ", file_input,
+       "\nFolder kerja R sekarang: ", getwd())
+}
+print(excel_sheets(file_input))   # harus ada: padi, jagung, ubi, nanas, pisang, kopi, tebu, kakao
+
+KW_PER_TON <- 10                  # 1 ton = 10 kuintal
+
+# ASUMSI YANG HARUS DICEK DAN DISITASI: populasi rumpun per hektare
+RUMPUN_PER_HA <- c(pisang = 1600,   # contoh: jarak tanam 2,5 m x 2,5 m
+                   nanas  = 40000)  # contoh: populasi nanas rakyat
+AMBANG_TON_HA <- 100                # produktivitas di atas ini ditandai "perlu dicek"
+KOMODITAS_KONVERSI <- names(RUMPUN_PER_HA)
+
+# TABEL SATUAN (satuan asli -> satuan akhir)
+# pembagi = angka pembagi nilai asli; NA = dihitung ulang dari produksi dan luas
+komoditas_standar <- c("padi", "jagung", "ubi kayu", "kopi", "tebu", "kakao")
+
+tabel_satuan <- bind_rows(
+  expand_grid(komoditas = komoditas_standar,
+              variabel  = c("produksi", "luas", "produktivitas")) |>
+    mutate(satuan_asli  = recode(variabel, produksi = "ton", luas = "ha",
+                                 produktivitas = "kw/ha"),
+           satuan_akhir = satuan_asli,
+           pembagi      = 1),
+  tribble(
+    ~komoditas, ~variabel,      ~satuan_asli,     ~satuan_akhir, ~pembagi,
+    "pisang",   "produksi",     "kuintal",        "ton",         KW_PER_TON,
+    "pisang",   "luas",         "rumpun",         "ha",          RUMPUN_PER_HA[["pisang"]],
+    "pisang",   "produktivitas","kuintal/rumpun", "kw/ha",       NA_real_,
+    "nanas",    "produksi",     "kuintal",        "ton",         KW_PER_TON,
+    "nanas",    "luas",         "rumpun",         "ha",          RUMPUN_PER_HA[["nanas"]],
+    "nanas",    "produktivitas","ton/rumpun",     "kw/ha",       NA_real_
+  )
+)
+print(tabel_satuan, n = Inf)
+
+#FUNGSI PEMBACA
+rapikan_nama <- function(x) {
+  x |>
+    str_squish() |>
+    str_remove(regex("^(kota|kab\\.?|kabupaten)\\s+", ignore_case = TRUE))
+}
+
+# ubah teks angka ("13.513,57") menjadi numerik; angka biasa dibiarkan
+angka <- function(x) {
+  if (is.numeric(x)) return(x)
+  x <- as.character(x)
+  hasil <- suppressWarnings(as.numeric(x))
+  ada_koma <- !is.na(x) & str_detect(x, ",")
+  hasil[ada_koma] <- suppressWarnings(
+    as.numeric(str_replace_all(str_replace_all(x[ada_koma], "\\.", ""), ",", ".")))
+  hasil
+}
+
+# Sheet "blok bertumpuk": judul (PRODUKSI / LUAS PANEN / PRODUKTIVITAS),
+# baris header tahun, lalu baris per kabupaten/kota. Dipakai jagung, ubi, nanas, pisang.
+baca_blok <- function(path, sheet, komoditas) {
+  raw <- read_excel(path, sheet = sheet, col_names = FALSE,
+                    col_types = "text", .name_repair = "minimal")
+  raw <- raw[, colSums(!is.na(raw)) > 0, drop = FALSE]
+  names(raw) <- paste0("k", seq_len(ncol(raw)))
+
+  judul     <- str_squish(str_to_upper(raw$k1))
+  idx_judul <- which(judul %in% c("PRODUKSI", "LUAS PANEN", "PRODUKTIVITAS"))
+
+  map_dfr(seq_along(idx_judul), function(i) {
+    baris_header <- idx_judul[i] + 1
+    akhir <- if (i < length(idx_judul)) idx_judul[i + 1] - 1 else nrow(raw)
+
+    header <- as.character(unlist(raw[baris_header, ]))
+    blok   <- raw[(baris_header + 1):akhir, , drop = FALSE]
+    blok   <- blok[!is.na(blok$k1), , drop = FALSE]
+
+    kolom_tahun <- which(str_detect(header, "^\\d{4}"))
+    tahun       <- as.integer(round(as.numeric(header[kolom_tahun])))
+
+    blok |>
+      select(kabupaten_kota = k1, all_of(paste0("k", kolom_tahun))) |>
+      setNames(c("kabupaten_kota", as.character(tahun))) |>
+      pivot_longer(-kabupaten_kota, names_to = "tahun", values_to = "nilai") |>
+      mutate(
+        komoditas = komoditas,
+        variabel  = recode(judul[idx_judul[i]],
+                           "PRODUKSI" = "produksi",
+                           "LUAS PANEN" = "luas",
+                           "PRODUKTIVITAS" = "produktivitas"),
+        tahun = as.integer(tahun),
+        nilai = angka(nilai)          # tanda "—" otomatis menjadi NA
+      )
+  })
+}
+
+# Sheet "lebar": kolom "Luas 2023", "Produksi 2023", "Produktivitas 2023", dst.
+# Dipakai kopi, tebu, kakao.
+baca_lebar <- function(path, sheet, komoditas) {
+  read_excel(path, sheet = sheet, .name_repair = "minimal") |>
+    select(where(~ !all(is.na(.x)))) |>
+    rename(kabupaten_kota = 1) |>
+    filter(!is.na(kabupaten_kota)) |>
+    pivot_longer(-kabupaten_kota,
+                 names_to = c("variabel", "tahun"),
+                 names_pattern = "^(Luas|Produksi|Produktivitas)\\s+(\\d{4})$",
+                 values_to = "nilai") |>
+    mutate(komoditas = komoditas,
+           variabel  = recode(variabel, "Luas" = "luas",
+                              "Produksi" = "produksi",
+                              "Produktivitas" = "produktivitas"),
+           tahun = as.integer(tahun),
+           nilai = angka(nilai))
+}
+
+# Sheet padi: otomatis mendeteksi format lebar atau format panjang
+baca_padi <- function(path, sheet = "padi") {
+  d <- read_excel(path, sheet = sheet, .name_repair = "minimal") |>
+    select(where(~ !all(is.na(.x))))
+
+  # Kasus A: kolom "Luas 2023", "Produksi 2023", ... -> sama seperti kopi/tebu/kakao
+  if (any(str_detect(names(d), "^(Luas|Produksi|Produktivitas)\\s+\\d{4}$"))) {
+    return(baca_lebar(path, sheet, "padi"))
+  }
+
+  # Kasus B: satu baris per kabupaten x tahun
+  nama     <- str_to_lower(names(d))
+  kol_kab  <- which(str_detect(nama, "kabupaten|kota|wilayah|daerah"))[1]
+  kol_thn  <- which(str_detect(nama, "tahun"))[1]
+  kol_luas <- which(str_detect(nama, "luas"))[1]
+  kol_prdv <- which(str_detect(nama, "produktivitas"))[1]
+  kol_prod <- which(str_detect(nama, "produksi") & !str_detect(nama, "produktivitas"))[1]
+
+  if (any(is.na(c(kol_kab, kol_thn, kol_luas, kol_prdv, kol_prod)))) {
+    stop("Kolom sheet padi tidak dikenali. Nama kolom saat ini: ",
+         paste(names(d), collapse = " | "),
+         "\nKirim hasil names(padi) supaya fungsi baca_padi bisa disesuaikan.")
+  }
+
+  tibble(kabupaten_kota = as.character(d[[kol_kab]]),
+         tahun          = as.integer(d[[kol_thn]]),
+         produksi       = angka(d[[kol_prod]]),
+         luas           = angka(d[[kol_luas]]),
+         produktivitas  = angka(d[[kol_prdv]])) |>
+    pivot_longer(c(produksi, luas, produktivitas),
+                 names_to = "variabel", values_to = "nilai") |>
+    mutate(komoditas = "padi")
+}
+
+#BACA SEMUA SHEET 
+long_asli <- bind_rows(
+  baca_padi(file_input),
+  baca_blok(file_input,  "jagung",  "jagung"),
+  baca_blok(file_input,  "ubi",     "ubi kayu"),
+  baca_blok(file_input,  "nanas",   "nanas"),
+  baca_blok(file_input,  "pisang",  "pisang"),
+  baca_lebar(file_input, "kopi",    "kopi"),
+  baca_lebar(file_input, "tebu",    "tebu"),
+  baca_lebar(file_input, "kakao",   "kakao")
+) |>
+  mutate(kabupaten_kota = rapikan_nama(kabupaten_kota)) |>
+  filter(!kabupaten_kota %in% c("Lampung", "Provinsi Lampung"),   # buang baris total
+         tahun %in% 2023:2025)
+
+# pastikan semua kombinasi komoditas x variabel punya aturan satuan
+tidak_terdaftar <- long_asli |>
+  distinct(komoditas, variabel) |>
+  anti_join(tabel_satuan, by = c("komoditas", "variabel"))
+if (nrow(tidak_terdaftar) > 0) {
+  print(tidak_terdaftar)
+  stop("Ada komoditas/variabel yang belum ada di tabel_satuan (lihat tabel di atas).")
+}
+
+#SIMPAN NILAI ASLI PISANG & NANAS (untuk audit) 
+audit_asli <- long_asli |>
+  filter(komoditas %in% KOMODITAS_KONVERSI) |>
+  pivot_wider(names_from = variabel, values_from = nilai) |>
+  rename(produksi_kw_asli = produksi,
+         luas_rumpun_asli = luas,
+         produktivitas_asli_per_rumpun = produktivitas)
+
+#KONVERSI SATUAN LEWAT TABEL SATUAN
+long_konversi <- long_asli |>
+  left_join(select(tabel_satuan, komoditas, variabel, pembagi),
+            by = c("komoditas", "variabel")) |>
+  mutate(nilai = if_else(is.na(pembagi), nilai, nilai / pembagi)) |>
+  select(-pembagi)
+
+#TABEL SERAGAM (1 baris = komoditas x tahun x kabupaten)
+data_seragam <- long_konversi |>
+  pivot_wider(names_from = variabel, values_from = nilai) |>
+  rename(produksi_ton = produksi, luas_panen_ha = luas,
+         produktivitas_kw_ha_asli = produktivitas) |>
+  mutate(
+    # produktivitas pisang & nanas dihitung ulang dari produksi (ton) dan luas (ha)
+    produktivitas_kw_ha = case_when(
+      komoditas %in% KOMODITAS_KONVERSI & luas_panen_ha > 0 ~
+        produksi_ton * KW_PER_TON / luas_panen_ha,
+      komoditas %in% KOMODITAS_KONVERSI ~ NA_real_,
+      TRUE ~ produktivitas_kw_ha_asli
+    ),
+    # nanas 2025: di file asli produksinya berupa rumus rata-rata 2023 dan 2024
+    status_data = if_else(komoditas == "nanas" & tahun == 2025,
+                          "imputasi (rata-rata 2023-2024)", "asli"),
+    perlu_dicek = case_when(
+      komoditas %in% KOMODITAS_KONVERSI &
+        produktivitas_kw_ha / KW_PER_TON > AMBANG_TON_HA ~
+        "produktivitas tidak wajar, cek asumsi rumpun/ha",
+      TRUE ~ NA_character_
+    )
+  ) |>
+  select(komoditas, tahun, kabupaten_kota,
+         produksi_ton, luas_panen_ha, produktivitas_kw_ha,
+         status_data, perlu_dicek, produktivitas_kw_ha_asli) |>
+  arrange(komoditas, tahun, kabupaten_kota)
+
+#UJI KONSISTENSI SATUAN 
+# Produktivitas bawaan diubah ke kw/ha, lalu dibandingkan dengan
+# produksi (ton) x 10 / luas (ha). Kalau satuan sudah benar, rasio mendekati 1.
+# (rasio pisang dan nanas tidak bergantung pada asumsi rumpun/ha)
+uji_satuan <- data_seragam |>
+  filter(luas_panen_ha > 0, !is.na(produksi_ton), !is.na(produktivitas_kw_ha_asli)) |>
+  mutate(
+    prdv_asli_kw_ha = case_when(
+      komoditas == "pisang" ~ produktivitas_kw_ha_asli * unname(RUMPUN_PER_HA["pisang"]),
+      komoditas == "nanas"  ~ produktivitas_kw_ha_asli * KW_PER_TON * unname(RUMPUN_PER_HA["nanas"]),
+      TRUE                  ~ produktivitas_kw_ha_asli
+    ),
+    rasio = (produksi_ton * KW_PER_TON / luas_panen_ha) / prdv_asli_kw_ha
+  ) |>
+  group_by(komoditas) |>
+  summarise(n_baris = n(), rasio_median = round(median(rasio), 3), .groups = "drop")
+cat("UJI SATUAN (rasio_median harus mendekati 1)")
+print(uji_satuan)
+
+#baris lain yang selisih produktivitasnya > 2% (selain pisang/nanas)
+cek_konsistensi <- data_seragam |>
+  filter(!komoditas %in% KOMODITAS_KONVERSI, luas_panen_ha > 0) |>
+  mutate(produktivitas_hitung = produksi_ton * KW_PER_TON / luas_panen_ha,
+         selisih_persen = 100 * (produktivitas_hitung - produktivitas_kw_ha_asli) /
+                          produktivitas_kw_ha_asli) |>
+  filter(abs(selisih_persen) > 2) |>
+  select(komoditas, tahun, kabupaten_kota, produksi_ton, luas_panen_ha,
+         produktivitas_bawaan = produktivitas_kw_ha_asli,
+         produktivitas_hitung, selisih_persen)
+
+data_seragam <- select(data_seragam, -produktivitas_kw_ha_asli)
+
+#RINGKASAN DI KONSOL
+cat("\nBaris data_seragam :", nrow(data_seragam), "\n")
+cat("Komoditas          :", paste(sort(unique(data_seragam$komoditas)), collapse = ", "), "\n")
+cat("Jumlah kab/kota    :", n_distinct(data_seragam$kabupaten_kota), "\n")
+print(table(data_seragam$komoditas))
+
+n_tidak_wajar <- sum(!is.na(data_seragam$perlu_dicek))
+if (n_tidak_wajar > 0) {
+  cat("PERINGATAN:", n_tidak_wajar, "baris pisang/nanas punya produktivitas di atas",
+      AMBANG_TON_HA, "ton/ha. Periksa asumsi RUMPUN_PER_HA.\n")
+}
+if (nrow(cek_konsistensi) > 0) {
+  cat("PERINGATAN:", nrow(cek_konsistensi),
+      "baris punya produktivitas bawaan yang tidak cocok dengan produksi/luas (lihat cek_konsistensi).\n")
+}
+
+View(tabel_satuan)      # aturan konversi satuan (bisa dipakai di laporan)
+View(data_seragam)      # semua komoditas dalam satu tabel
+View(audit_asli)        # nilai asli pisang dan nanas sebelum konversi
+```
+
+# CLEANING DATA
+
+```{r}
+#DATA CLEANING
+komoditas_dibuang <- c("tebu")      # komoditas yang tidak dipakai
+
+# kondisi awal
+cat("SEBELUM CLEANINGn")
+print(data_seragam |>
+        group_by(komoditas) |>
+        summarise(baris = n(),
+                  na_produksi      = sum(is.na(produksi_ton)),
+                  na_luas          = sum(is.na(luas_panen_ha)),
+                  na_produktivitas = sum(is.na(produktivitas_kw_ha)),
+                  .groups = "drop"))
+
+# rapikan nama wilayah dan buang komoditas yang tidak dipakai
+d <- data_seragam |>
+  mutate(tahun          = as.integer(tahun),
+         kabupaten_kota = str_squish(kabupaten_kota),
+         kabupaten_kota = recode(kabupaten_kota,
+                                 "Tulangbawang" = "Tulang Bawang",
+                                 "Tuba Barat"   = "Tulang Bawang Barat")) |>
+  filter(!str_to_lower(komoditas) %in% komoditas_dibuang)
+
+# cek duplikat
+duplikat <- d |> count(komoditas, tahun, kabupaten_kota) |> filter(n > 1)
+cat("\nBaris duplikat:", nrow(duplikat), "\n")
+cat("Jumlah kab/kota:", n_distinct(d$kabupaten_kota), "(harus 15)\n")
+
+# isi missing value dengan rata-rata
+d <- d |> mutate(terisi = is.na(produksi_ton))
+
+#rata-rata produksi kabupaten yang sama di tahun lain
+d <- d |>
+  group_by(komoditas, kabupaten_kota) |>
+  mutate(rata_kab = mean(produksi_ton, na.rm = TRUE),
+         produksi_ton = if_else(is.na(produksi_ton) & !is.nan(rata_kab),
+                                rata_kab, produksi_ton)) |>
+  ungroup() |>
+  select(-rata_kab) |>
+  mutate(produktivitas_kw_ha = if_else(terisi & !is.na(produksi_ton) & luas_panen_ha > 0,
+                                       produksi_ton * 10 / luas_panen_ha,
+                                       produktivitas_kw_ha))
+
+#kabupaten yang kosong di SEMUA tahun -> rata-rata produktivitas kabupaten lain
+d <- d |>
+  group_by(komoditas, tahun) |>
+  mutate(prod_rata = mean(produktivitas_kw_ha, na.rm = TRUE)) |>
+  ungroup() |>
+  mutate(produksi_ton = if_else(is.na(produksi_ton) & !is.nan(prod_rata) & luas_panen_ha > 0,
+                                prod_rata * luas_panen_ha / 10, produksi_ton),
+         produktivitas_kw_ha = if_else(terisi & !is.na(produksi_ton) & luas_panen_ha > 0,
+                                       produksi_ton * 10 / luas_panen_ha,
+                                       produktivitas_kw_ha)) |>
+  select(-prod_rata)
+
+cat("\nBaris yang diisi rata-rata:", sum(d$terisi), "\n")
+cat("NA yang masih tersisa     :",
+    sum(is.na(d$produksi_ton) | is.na(d$luas_panen_ha) | is.na(d$produktivitas_kw_ha)),
+    "(harus 0)\n")
+
+# data final (layout untuk analisis)
+data_final <- d |>
+  transmute(tahun,
+            kabupaten_kota,
+            komoditas        = str_to_title(komoditas),
+            produksi         = round(produksi_ton, 2),
+            luas_panen_areal = round(luas_panen_ha, 4),
+            produktivitas    = round(produktivitas_kw_ha, 2)) |>
+  arrange(tahun, kabupaten_kota, komoditas)
+
+cat("Jumlah baris data_final:", nrow(data_final), "(harus 315)\n")
+View(data_final)
+
+#DATA JOINING (LQ + frekuensi kemenangan)
+batas_juara  <- 5      # menang di satu parameter kalau peringkat <= 5 dari 15
+batas_menang <- 2      # minimal menang di berapa parameter (dari 3)
+batas_warna  <- 3      # LQ di atas angka ini dipotong di grafik panel
+
+# rata-rata 2023-2025 per kabupaten x komoditas
+rata <- data_final |>
+  group_by(kabupaten_kota, komoditas) |>
+  summarise(produksi         = mean(produksi, na.rm = TRUE),
+            luas_panen_areal = mean(luas_panen_areal, na.rm = TRUE),
+            produktivitas    = mean(produktivitas, na.rm = TRUE),
+            .groups = "drop")
+
+total_semua <- sum(rata$produksi)
+
+# LQ berdasarkan produksi
+lq <- rata |>
+  group_by(kabupaten_kota) |>
+  mutate(porsi_kab = produksi / sum(produksi)) |>
+  ungroup() |>
+  group_by(komoditas) |>
+  mutate(porsi_prov = sum(produksi) / total_semua) |>
+  ungroup() |>
+  mutate(LQ = porsi_kab / porsi_prov)
+
+# frekuensi kemenangan (3 parameter)
+menang <- rata |>
+  group_by(komoditas) |>
+  mutate(m_produksi      = rank(-produksi, ties.method = "min")         <= batas_juara,
+         m_luas          = rank(-luas_panen_areal, ties.method = "min") <= batas_juara,
+         m_produktivitas = rank(-produktivitas, ties.method = "min")    <= batas_juara) |>
+  ungroup() |>
+  mutate(skor_menang = m_produksi + m_luas + m_produktivitas) |>
+  select(kabupaten_kota, komoditas, skor_menang)
+
+# gabungkan: unggul = LQ > 1 DAN menang >= batas_menang
+hasil <- lq |>
+  left_join(menang, by = c("kabupaten_kota", "komoditas")) |>
+  mutate(unggul   = LQ > 1 & skor_menang >= batas_menang,
+         LQ_warna = pmin(LQ, batas_warna))
+
+cat("\nKomoditas dengan LQ > 1                    :", sum(hasil$LQ > 1), "\n")
+cat("Yang juga lolos frekuensi kemenangan (final):", sum(hasil$unggul), "\n")
+
+# EKSTRAKSI NILAI MAKSIMUM
+tabel_unggulan <- hasil |>
+  group_by(kabupaten_kota) |>
+  summarise(
+    unggulan_utama = if (any(unggul)) komoditas[unggul][which.max(LQ[unggul])] else "Belum ada",
+    LQ_utama       = if (any(unggul)) round(max(LQ[unggul]), 2) else NA_real_,
+    skor_menang    = if (any(unggul)) as.numeric(skor_menang[unggul][which.max(LQ[unggul])]) else NA_real_,
+    semua_unggulan = if (any(unggul)) str_c(komoditas[unggul][order(-LQ[unggul])], collapse = ", ") else "-",
+    .groups = "drop"
+  ) |>
+  arrange(desc(LQ_utama))
+
+print(tabel_unggulan, n = Inf, width = Inf)
+View(tabel_unggulan)
+
+utama <- hasil |>
+  filter(unggul) |>
+  group_by(kabupaten_kota) |>
+  slice_max(LQ, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+ringkasan_provinsi <- utama |>
+  count(komoditas, name = "jumlah_kabupaten_utama") |>
+  arrange(desc(jumlah_kabupaten_utama))
+print(ringkasan_provinsi)
+
+# LANGKAH 5: VISUALISASI
+warna <- setNames(scales::hue_pal()(n_distinct(hasil$komoditas)),
+                  sort(unique(hasil$komoditas)))     # warna tetap per komoditas
+
+# Grafik 1: komoditas unggulan utama tiap kabupaten/kota
+g1 <- ggplot(utama, aes(x = reorder(kabupaten_kota, LQ), y = LQ, fill = komoditas)) +
+  geom_col() +
+  geom_text(aes(label = sprintf("%.2f", LQ)), hjust = -0.15, size = 3.3) +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  coord_flip() +
+  scale_fill_manual(values = warna, drop = FALSE) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Komoditas unggulan utama tiap kabupaten/kota",
+       subtitle = "Komoditas dengan LQ tertinggi; garis putus-putus = LQ 1",
+       x = NULL, y = "Location Quotient (LQ)", fill = "Komoditas") +
+  theme_minimal(base_size = 11)
+print(g1)
+
+# Grafik 2: semua komoditas unggul per kabupaten (dibagi 2 gambar)
+data_unggul <- hasil |> filter(unggul)
+daftar_kab  <- sort(unique(data_unggul$kabupaten_kota))
+separuh     <- ceiling(length(daftar_kab) / 2)
+kelompok1   <- daftar_kab[1:separuh]
+kelompok2   <- daftar_kab[(separuh + 1):length(daftar_kab)]
+
+buat_grafik <- function(kab, judul) {
+  data_unggul |>
+    filter(kabupaten_kota %in% kab) |>
+    ggplot(aes(x = LQ_warna, y = reorder(komoditas, LQ_warna), fill = komoditas)) +
+    geom_col(show.legend = FALSE) +
+    facet_wrap(~ kabupaten_kota, scales = "free_y", ncol = 3) +
+    geom_vline(xintercept = 1, linetype = "dashed") +
+    scale_fill_manual(values = warna) +
+    scale_x_continuous(limits = c(0, batas_warna), breaks = 0:batas_warna) +
+    labs(title = judul, x = paste0("LQ (dipotong di ", batas_warna, ")"), y = NULL) +
+    theme_minimal(base_size = 10)
+}
+g2a <- buat_grafik(kelompok1, "Semua komoditas unggul per kabupaten/kota (1)")
+g2b <- buat_grafik(kelompok2, "Semua komoditas unggul per kabupaten/kota (2)")
+print(g2a)
+print(g2b)
+
+# Grafik 3: komoditas paling unggul di tingkat provinsi
+g3 <- ggplot(ringkasan_provinsi,
+             aes(x = reorder(komoditas, jumlah_kabupaten_utama),
+                 y = jumlah_kabupaten_utama, fill = komoditas)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = jumlah_kabupaten_utama), hjust = -0.3, size = 4) +
+  coord_flip() +
+  scale_fill_manual(values = warna) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Komoditas unggulan utama di Provinsi Lampung",
+       subtitle = "Jumlah kabupaten/kota yang komoditas tersebut menjadi unggulan utamanya",
+       x = NULL, y = "Jumlah kabupaten/kota") +
+  theme_minimal(base_size = 11)
+print(g3)
+
+```
